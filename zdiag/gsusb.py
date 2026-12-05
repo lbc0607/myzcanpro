@@ -408,6 +408,75 @@ class GsUsbDevice:
                 self.proc_us = us if not self.proc_us else self.proc_us * 0.95 + us * 0.05
 
 
+class _OffsetTap:
+    """Hands the monitor the GLOBAL channel number: GsUsbBus only knows its channel on its own adapter (always 0 on a single-channel one)."""
+
+    def __init__(self, tap, offset: int) -> None:
+        self._tap, self._off = tap, offset
+
+    def feed(self, ch, *a, **k):
+        return self._tap.feed(ch + self._off, *a, **k)
+
+    def feed_err(self, ch, *a, **k):
+        return self._tap.feed_err(ch + self._off, *a, **k)
+
+    def __getattr__(self, name):
+        return getattr(self._tap, name)
+
+
+class MultiGsDevice:
+    """Several gs_usb adapters (e.g. two single-channel CANables, one per channel of a CAN FD box) opened as ONE device:
+    adapter 0's channels come first, then adapter 1's, ...  Same interface DeviceManager uses on GsUsbDevice."""
+
+    def __init__(self, name: str, devices: List["GsUsbDevice"]) -> None:
+        if not devices:
+            raise GsUsbError("没有可用的 gs_usb 适配器")
+        self.name, self.index = name, 0
+        self.devices = list(devices)
+        self._map: List[Tuple["GsUsbDevice", int]] = [(d, c) for d in self.devices for c in range(d.channels)]
+        self.channels = len(self._map)
+        self.buses: Dict[int, "GsUsbBus"] = {}
+        self._lock = threading.RLock()
+
+    @property
+    def is_fd_dev(self) -> bool:
+        return any(d.is_fd_dev for d in self.devices)
+
+    @property
+    def proc_us(self) -> float:
+        return max(d.proc_us for d in self.devices)
+
+    def info(self) -> dict:
+        return dict(adapters=[d.info() for d in self.devices], channels=self.channels)
+
+    def start_channel(self, channel: int, cfg: ChannelCfg, tap=None, extra_flags: int = 0) -> "GsUsbBus":
+        with self._lock:
+            if not 0 <= channel < self.channels:
+                raise GsUsbError(f"该设备没有通道{channel}")
+            if channel in self.buses:
+                raise GsUsbError(f"通道{channel} 已经启动")
+            dev, local = self._map[channel]
+            bus = dev.start_channel(local, cfg, _OffsetTap(tap, channel - local) if tap is not None else None, extra_flags)
+            self.buses[channel] = bus
+            return bus
+
+    def stop_channel(self, channel: int) -> None:
+        with self._lock:
+            bus = self.buses.pop(channel, None)
+            dev, local = self._map[channel] if 0 <= channel < self.channels else (None, 0)
+        if bus is not None and dev is not None:
+            dev.stop_channel(local)
+
+    def close(self) -> None:
+        for ch in list(self.buses):
+            self.stop_channel(ch)
+        for d in self.devices:
+            try:
+                d.close()
+            except Exception:
+                pass
+
+
 class GsUsbBus(Bus):
     """One started channel.  Owns the BusStats and the receive queue; TX is flow-controlled by the device's echo frames."""
 

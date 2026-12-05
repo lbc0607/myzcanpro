@@ -172,7 +172,11 @@ class Ops:
                           "bus_load_percent": None if st is None or st.load is None else round(float(st.load), 1),
                           "in_use_by_window": n in d.owners and n not in self._owner,
                           "usb": self._usb_diag(d, n)})
-        return {"device": d.name, "index": d.index, "is_open": d.is_open, "channels": chans,
+        try:
+            total = d.channel_total() if d.is_open else 0           # what the OPENED device really has (gs_usb: depends on the adapters)
+        except Exception:
+            total = 0
+        return {"device": d.name, "index": d.index, "is_open": d.is_open, "channel_total": total, "channels": chans,
                 "senders": self.cyclic_list()["senders"], "recording": self.ctx.dev.tap.recorder is not None,
                 "scan_dir": self.ctx.scan_dir}
 

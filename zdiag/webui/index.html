@@ -175,7 +175,7 @@ function renderDevice(){
   $("#dev").disabled=$("#devidx").disabled=ST.is_open;
   $("#benchcard").style.display=ST.is_open&&/gs_usb/.test(ST.device)?"":"none";
   $("#devmsg").textContent=ST.is_open?`已打开: ${ST.device} #${ST.index}`:"设备未打开";
-  const n=ST.is_open?(DL.channel_counts[ST.device]||1):0, box=$("#chans");
+  const n=ST.is_open?(ST.channel_total||DL.channel_counts[ST.device]||1):0, box=$("#chans");
   while(box.children.length<n){box.appendChild(chanCard(box.children.length))}
   while(box.children.length>n)box.lastChild.remove();
   [...box.children].forEach((el,i)=>{const c=ST.channels.find(x=>x.channel===i);el.querySelector(".go").textContent=c?"停止通道":"启动通道";el.querySelector(".go").classList.toggle("d",!!c);el.querySelector(".go").classList.toggle("p",!c);

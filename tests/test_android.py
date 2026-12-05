@@ -166,6 +166,93 @@ class AndroidUsb(unittest.TestCase):
             del os.environ["ANDROID_ROOT"], os.environ["ANDROID_DATA"]
 
 
+class _TapRec:
+    def __init__(self):
+        self.seen = []
+
+    def feed(self, ch, fr, direction, ts=None, err=False):
+        self.seen.append((ch, fr.can_id, direction))
+
+    def feed_err(self, ch, ts=None):
+        pass
+
+    def stop_record(self):
+        pass
+
+
+class MultiAdapter(unittest.TestCase):
+    """Two single-channel gs_usb adapters on one phone = channels 0 and 1 (each wired to one channel of a CAN FD box)."""
+    A, B = "/dev/bus/usb/001/004", "/dev/bus/usb/001/005"
+    CFG = dict(protocol="CAN FD", bitrate_kbps=500, data_kbps=2000)
+
+    def setUp(self):
+        self.fa, self.fb = FakeUsb(), FakeUsb()
+        self.pa, self.pb = FakeUsb(), FakeUsb()                              # the far ends (the two channels of the other box)
+        self.fa.peer, self.pa.peer = self.pa, self.fa
+        self.fb.peer, self.pb.peer = self.pb, self.fb
+        AU.attach(FakeConn(self.fb), 0, "IN", "OUT", None, None, None, self.B)     # attached in the "wrong" order on purpose
+        AU.attach(FakeConn(self.fa), 0, "IN", "OUT", None, None, None, self.A)
+        self.peers = [G.GsUsbDevice("gs", 0, "", io=self.pa), G.GsUsbDevice("gs", 0, "", io=self.pb)]
+        self.pbus = [d.start_channel(0, ChannelCfg(**self.CFG)) for d in self.peers]
+
+    def tearDown(self):
+        for d in self.peers:
+            d.close()
+        AU.detach()
+
+    def test_two_adapters_become_two_channels_in_name_order(self):
+        dm = DeviceManager("")
+        dm.tap = _TapRec()
+        dm.open(GS_DEVICE, 0)
+        self.assertEqual(dm.channel_total(), 2)
+        dm.start_channel(0, ChannelCfg(**self.CFG))
+        dm.start_channel(1, ChannelCfg(**self.CFG))
+        dm.chans[0].bus.send(CanFrame(0x100, b"\x01\x02", fd=True))
+        dm.chans[1].bus.send(CanFrame(0x200, b"\x03\x04", fd=True))
+        self.assertEqual(self.pbus[0].recv(1.0).can_id, 0x100)                    # channel 0 = adapter A (lower name) -> far end A
+        self.assertEqual(self.pbus[1].recv(1.0).can_id, 0x200)
+        self.assertIsNone(self.pbus[0].recv(0.1))
+        self.assertIsNone(self.pbus[1].recv(0.1))
+        self.pbus[1].send(CanFrame(0x300, b"\x05", fd=True))
+        self.assertEqual(dm.chans[1].bus.recv(1.0).can_id, 0x300)
+        self.assertIsNone(dm.chans[0].bus.recv(0.1))
+        tx = {(c, i) for c, i, d in dm.tap.seen if d == "TX"}                    # the monitor gets GLOBAL channel numbers
+        self.assertEqual(tx, {(0, 0x100), (1, 0x200)})
+        self.assertIn((1, 0x300, "RX"), dm.tap.seen)
+        dm.stop_channel(1)
+        dm.start_channel(1, ChannelCfg(**self.CFG))                              # a channel can be restarted on its own
+        dm.close()
+
+    def test_status_reports_real_channel_total(self):
+        from zdiag.ops import Ops
+        from zdiag_ui.appctx import AppContext
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, True)
+        ops = Ops(AppContext(home))
+        ops.ctx.dev.open(GS_DEVICE, 0)
+        self.assertEqual(ops.status()["channel_total"], 2)
+        ops.ctx.dev.close()
+        self.assertEqual(ops.status()["channel_total"], 0)
+
+    def test_detach_one_adapter_keeps_the_other(self):
+        self.assertEqual(len(AU.all_current()), 2)
+        AU.detach(self.A)
+        self.assertEqual(len(AU.all_current()), 1)
+        self.assertIs(AU.current(), AU.all_current()[0])
+        dm = DeviceManager("")
+        dm.open(GS_DEVICE, 0)
+        self.assertEqual(dm.channel_total(), 1)
+        dm.close()
+        AU.detach()
+        self.assertEqual(AU.all_current(), [])
+
+    def test_unnamed_attach_still_replaces_the_single_slot(self):
+        AU.detach()
+        AU.attach(FakeConn(FakeUsb()), 0, "IN", "OUT")
+        AU.attach(FakeConn(FakeUsb()), 0, "IN", "OUT")
+        self.assertEqual(len(AU.all_current()), 1)
+
+
 class Bench(unittest.TestCase):
     def test_usb_bench_runs_on_a_gs_usb_device(self):
         from zdiag.ops import Ops, OpsError

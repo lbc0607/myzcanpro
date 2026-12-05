@@ -1,7 +1,7 @@
 """Entry points the Android app calls through Chaquopy: start the operations layer + local RPC/web UI inside the app process.
 
     start(home)            -> JSON {"url": ..., "token": ...}   (idempotent)
-    attach_usb(...)/detach_usb()  hand the opened USB connection to the gs_usb driver
+    attach_usb(...)/detach_usb()  hand the opened USB connection(s) to the gs_usb driver (one call per adapter; several adapters = several channels)
     stop()
 The page served at "/" is zdiag/webui/index.html; the app loads  <url>/#<token>  in a WebView."""
 import json
@@ -36,17 +36,17 @@ def start(home: str) -> str:
         return json.dumps(info)
 
 
-def attach_usb(conn, ifnum, ep_in, ep_out, present=None, reader=None, writer=None) -> None:
+def attach_usb(conn, ifnum, ep_in, ep_out, present=None, reader=None, writer=None, name="") -> None:
     from . import android_usb
     chk = None
     if present is not None:
         chk = lambda: bool(present.getAsBoolean())          # java.util.function.BooleanSupplier
-    android_usb.attach(conn, int(ifnum), ep_in, ep_out, chk, reader, writer)
+    android_usb.attach(conn, int(ifnum), ep_in, ep_out, chk, reader, writer, str(name or ""))
 
 
-def detach_usb() -> None:
+def detach_usb(name=None) -> None:
     from . import android_usb
-    android_usb.detach()
+    android_usb.detach(None if name is None else str(name))
 
 
 def stop() -> None:

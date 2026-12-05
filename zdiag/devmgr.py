@@ -146,14 +146,27 @@ class DeviceManager:
 
     def _open_gs(self, name: str, index: int):
         try:
-            from .gsusb import GsUsbDevice
+            from .gsusb import GsUsbDevice, MultiGsDevice
             from . import android_usb
-            io = android_usb.current()                         # on the phone the app hands over the USB connection it opened
-            if io is None and android_usb.on_android():
+            ios = android_usb.all_current()                    # on the phone the app hands over the USB connection(s) it opened
+            if not ios and android_usb.on_android():
                 raise ConnError("请先在 App 里用 USB 线连接适配器并允许 USB 权限")
-            if io is not None:
+            for io in ios:
                 io.flush()                                     # frames that piled up while no device was open
-            return GsUsbDevice(name, index, self.dll_dir, io=io)
+            if len(ios) <= 1:
+                return GsUsbDevice(name, index, self.dll_dir, io=ios[0] if ios else None)
+            devs = []                                          # several adapters: one device whose channels are numbered adapter by adapter
+            try:
+                for io in ios:
+                    devs.append(GsUsbDevice(name, index, self.dll_dir, io=io))
+            except Exception:
+                for d in devs:
+                    try:
+                        d.close()
+                    except Exception:
+                        pass
+                raise
+            return MultiGsDevice(name, devs)
         except ConnError:
             raise
         except Exception as e:

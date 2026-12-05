@@ -41,10 +41,15 @@ import java.util.function.BooleanSupplier
 class MainActivity : Activity() {
     private lateinit var web: WebView
     private lateinit var usb: UsbManager
-    private var device: UsbDevice? = null
-    private var reader: UsbReader? = null
-    private var writer: UsbWriter? = null
-    private var pump: UsbPump? = null
+    /** One entry per plugged-in adapter (key = UsbDevice.deviceName): its USB connection and the threads that move its frames.
+     *  Several single-channel adapters (e.g. one per channel of a CAN FD box) become channels 0, 1, ... in the order of their names. */
+    private class Adapter(val dev: UsbDevice) {
+        var reader: UsbReader? = null
+        var writer: UsbWriter? = null
+        var pump: UsbPump? = null
+        fun stop() { reader?.stop(); writer?.stop(); pump?.stop(); reader = null; writer = null; pump = null }
+    }
+    private val adapters = LinkedHashMap<String, Adapter>()
     private var url = ""
     private var token = ""
     private val ids = listOf(0x1D50 to 0x606F, 0x1209 to 0x2323)
@@ -55,16 +60,19 @@ class MainActivity : Activity() {
         override fun onReceive(c: Context, i: Intent) {
             when (i.action) {
                 actPerm -> {
-                    if (i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) findDevice()?.let { open(it) }
+                    // opens every adapter that already has permission and asks for the next one (one dialog at a time)
+                    if (i.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) connectUsb()
                     else usbState("没有 USB 权限，请点击“连接 USB”重试")
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                     val d: UsbDevice? = i.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-                    if (d != null && d.deviceName == device?.deviceName) {
-                        device = null
-                        py().callAttr("detach_usb")
-                        try { stopService(Intent(this@MainActivity, PerfService::class.java)) } catch (_: Throwable) {}
-                        usbState("适配器已拔出，请重新插入后关闭并重新打开设备")
+                    val a = if (d != null) adapters.remove(d.deviceName) else null
+                    if (d != null && a != null) {
+                        a.stop()
+                        py().callAttr("detach_usb", d.deviceName)               // only this adapter; the others keep running
+                        if (adapters.isEmpty()) try { stopService(Intent(this@MainActivity, PerfService::class.java)) } catch (_: Throwable) {}
+                        usbState(if (adapters.isEmpty()) "适配器已拔出，请重新插入后关闭并重新打开设备"
+                                 else "有一个适配器已拔出（还剩 ${adapters.size} 个），请关闭并重新打开设备")
                     }
                 }
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> connectUsb()
@@ -123,6 +131,8 @@ class MainActivity : Activity() {
         try { unregisterReceiver(receiver) } catch (_: Exception) {}
         if (isFinishing) {
             try { py().callAttr("stop") } catch (_: Throwable) {}
+            adapters.values.forEach { it.stop() }
+            adapters.clear()
             try { stopService(Intent(this, PerfService::class.java)) } catch (_: Throwable) {}
             Perf.stop()
         }
@@ -137,17 +147,26 @@ class MainActivity : Activity() {
         web.evaluateJavascript("window.onUsbState&&window.onUsbState(${JSONObject.quote(msg)})", null)
     }
 
-    private fun findDevice(): UsbDevice? = usb.deviceList.values.firstOrNull { (it.vendorId to it.productId) in ids }
+    /** Every plugged-in gs_usb / candleLight adapter, in the order that becomes the channel numbering (same sort as zdiag/android_usb.py). */
+    private fun findDevices(): List<UsbDevice> =
+        usb.deviceList.values.filter { (it.vendorId to it.productId) in ids }.sortedBy { it.deviceName }
 
     private fun connectUsb() {
-        val d = findDevice()
-        if (d == null) { usbState("没有发现适配器：请用 USB 数据线连接 CANable"); return }
-        if (!usb.hasPermission(d)) {
-            val pi = PendingIntent.getBroadcast(this, 0, Intent(actPerm).setPackage(packageName), PendingIntent.FLAG_MUTABLE)
-            usb.requestPermission(d, pi)
-            return
+        val ds = findDevices()
+        if (ds.isEmpty()) { usbState("没有发现适配器：请用 USB 数据线连接 CANable"); return }
+        var asked = false
+        for (d in ds) {
+            if (adapters.containsKey(d.deviceName)) continue          // already open
+            if (!usb.hasPermission(d)) {
+                if (!asked) {                                         // one permission dialog at a time; the grant comes back to connectUsb()
+                    asked = true
+                    val pi = PendingIntent.getBroadcast(this, 0, Intent(actPerm).setPackage(packageName), PendingIntent.FLAG_MUTABLE)
+                    usb.requestPermission(d, pi)
+                }
+                continue
+            }
+            open(d)
         }
-        open(d)
     }
 
     private fun open(d: UsbDevice) {
@@ -165,23 +184,27 @@ class MainActivity : Activity() {
                 if (e.direction == UsbConstants.USB_DIR_IN) { if (epIn == null) epIn = e } else if (epOut == null) epOut = e
             }
             if (epIn == null || epOut == null) { usbState("没有找到批量传输端点（固件不是 Candlelight？）"); return }
-            device = d
             val name = d.deviceName
-            reader?.stop(); writer?.stop(); pump?.stop()
-            reader = null; writer = null; pump = null
+            adapters.remove(name)?.stop()
+            val a = Adapter(d)
             val supplier = BooleanSupplier { usb.deviceList.containsKey(name) }
             try {
-                pump = UsbPump(conn, epIn, epOut)                  // asynchronous: several transfers in flight (preferred)
-                py().callAttr("attach_usb", conn, intf.id, epIn, epOut, supplier, pump, pump)
+                val p = UsbPump(conn, epIn, epOut)                  // asynchronous: several transfers in flight (preferred)
+                a.pump = p
+                py().callAttr("attach_usb", conn, intf.id, epIn, epOut, supplier, p, p, name)
             } catch (e: Throwable) {
-                pump?.stop(); pump = null
+                a.pump?.stop(); a.pump = null
                 usbState("异步 USB 不可用（$e），改用同步方式")
-                reader = UsbReader(conn, epIn)
-                writer = UsbWriter(conn, epOut)
-                py().callAttr("attach_usb", conn, intf.id, epIn, epOut, supplier, reader, writer)
+                val r = UsbReader(conn, epIn)
+                val w = UsbWriter(conn, epOut)
+                a.reader = r; a.writer = w
+                py().callAttr("attach_usb", conn, intf.id, epIn, epOut, supplier, r, w, name)
             }
+            adapters[name] = a
             startBoost()
-            usbState("已连接 ${d.productName ?: "CAN 适配器"}（${"%04X".format(d.vendorId)}:${"%04X".format(d.productId)}），可以在下面打开设备")
+            val n = adapters.size
+            usbState(if (n == 1) "已连接 ${d.productName ?: "CAN 适配器"}（${"%04X".format(d.vendorId)}:${"%04X".format(d.productId)}），可以在下面打开设备"
+                     else "已连接 $n 个适配器，按 USB 设备名顺序依次是通道 0~${n - 1}；已打开的设备请先关闭再重新打开，新接入的适配器才会加入")
         } catch (e: Throwable) {
             usbState("连接失败: $e")
         }

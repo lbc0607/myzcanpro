@@ -158,7 +158,10 @@ class AndroidUsbIO(UsbIO):
                     pass
 
 
-_current: Optional[AndroidUsbIO] = None
+# Every adapter the app has handed over, keyed by the Android device name (e.g. /dev/bus/usb/001/004).  Several single-channel adapters
+# (one per CAN-FD-200 channel, say) are opened together by DeviceManager and show up as channels 0, 1, ... in the order of their names.
+# attach() without a name uses the key "" - one anonymous slot that a later attach() replaces (the old single-adapter behaviour).
+_ios: "dict[str, AndroidUsbIO]" = {}
 _cur_lock = threading.Lock()
 
 
@@ -174,24 +177,36 @@ def _install_hooks() -> None:
         pass                                                           # not on Android (tests)
 
 
-def attach(conn, ifnum: int, ep_in, ep_out, present=None, reader=None, writer=None) -> None:
-    """Called by the app once the permission is granted and the interface is claimed."""
-    global _current
+def attach(conn, ifnum: int, ep_in, ep_out, present=None, reader=None, writer=None, name: str = "") -> None:
+    """Called by the app once the permission is granted and the interface is claimed (once per adapter; `name` = UsbDevice.deviceName)."""
     _install_hooks()
+    new = AndroidUsbIO(conn, ifnum, ep_in, ep_out, present, reader, writer)
     with _cur_lock:
-        old, _current = _current, AndroidUsbIO(conn, ifnum, ep_in, ep_out, present, reader, writer)
+        old = _ios.pop(name or "", None)
+        _ios[name or ""] = new
     if old is not None:
         old.release()
 
 
-def detach() -> None:
-    global _current
+def detach(name: Optional[str] = None) -> None:
+    """Drop one adapter (by name) or, without a name, all of them."""
     with _cur_lock:
-        old, _current = _current, None
-    if old is not None:
-        old.release()
+        if name is None:
+            olds = list(_ios.values())
+            _ios.clear()
+        else:
+            o = _ios.pop(name, None)
+            olds = [o] if o is not None else []
+    for o in olds:
+        o.release()
+
+
+def all_current() -> "list[AndroidUsbIO]":
+    """Live adapters in a stable order (sorted by device name) - this order is the channel numbering."""
+    with _cur_lock:
+        return [io for _, io in sorted(_ios.items()) if not io._closed]
 
 
 def current() -> Optional[AndroidUsbIO]:
-    with _cur_lock:
-        return _current if _current is not None and not _current._closed else None
+    ios = all_current()
+    return ios[0] if ios else None
